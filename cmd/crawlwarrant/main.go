@@ -1,6 +1,6 @@
 // Command crawlwarrant reads a robots.txt file against what crawler operators
 // publish about the tokens it names and reports where the file contradicts
-// itself.
+// itself, and reads access logs into the four buckets an audit keeps apart.
 package main
 
 import (
@@ -10,12 +10,16 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
+	"github.com/polycratia/crawlwarrant/audit"
+	"github.com/polycratia/crawlwarrant/identity"
 	"github.com/polycratia/crawlwarrant/lint"
 	"github.com/polycratia/crawlwarrant/robots"
 	"github.com/polycratia/crawlwarrant/webbotauth"
@@ -31,14 +35,19 @@ const (
 // DefaultTimeout bounds one fetch when -timeout gives none.
 const DefaultTimeout = 10 * time.Second
 
-const usage = `usage: crawlwarrant lint [flags] <path or URL>
+const usage = `usage: crawlwarrant <command> [flags] [arguments]
+
+commands:
+  lint   read a robots.txt file against what crawler operators publish
+  audit  read access logs into the four buckets an audit keeps apart
+
+crawlwarrant lint [flags] <path or URL>
 
 lint reads a robots.txt file against what crawler operators publish about the
 tokens it names. A path is read from disk; an http or https URL is fetched
 through the address policy a key directory fetch dials under, following up to
 the five redirects RFC 9309 asks for, with every hop checked again.
 
-flags:
   -citation        the site wants to be cited in AI answers, which makes a
                    disallowed search-index crawler an error, not a warning
   -json            print the findings as JSON
@@ -47,6 +56,23 @@ flags:
 
 exit codes: 0 nothing worse than a warning, 1 at least one error, 2 the file
 could not be read.
+
+crawlwarrant audit [flags] <log path>...
+
+audit reads Combined Log Format, the Cloudflare log export JSON and JSON lines,
+and puts every line naming a published token into one of four buckets that are
+never summed. A path of "-" reads the log from standard input.
+
+  -dns             make the reverse lookups at audit time, labelled as made
+                   then, for the tokens whose operators publish suffixes
+  -json            print the report as JSON
+  -now value       RFC 3339 moment the audit is made (default now)
+  -robots value    dated robots.txt, as <date>=<path> or a path named like
+                   robots.2026-11-01.txt, given once per version
+  -snapshots value JSON file of recorded range fetches, given once per file
+
+exit codes: 0 the audit ran, 1 some lines could not be read, 2 the logs or the
+material they are read against could not be read.
 `
 
 var (
@@ -55,7 +81,7 @@ var (
 )
 
 func main() {
-	c := command{out: os.Stdout}
+	c := command{out: os.Stdout, in: os.Stdin}
 	code, err := c.run(os.Args[1:])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crawlwarrant: %v\n", err)
@@ -63,16 +89,32 @@ func main() {
 	os.Exit(code)
 }
 
-// command is one run of the tool: where output goes and, for a URL, the
-// address policy and the resolver a fetch dials under. The tests set their own
-// of each, so none of them reaches a network a published policy would refuse.
+// command is one run of the tool: where output goes, where a path of "-" reads
+// from, and, for a URL, the address policy and the resolvers a fetch or an
+// audit works through. The tests set their own of each, so none of them
+// reaches a network a published policy would refuse, or live DNS.
 type command struct {
 	out      io.Writer
+	in       io.Reader
 	policy   func(netip.Addr) error
 	resolver webbotauth.Resolver
+	names    identity.Resolver
 }
 
-// report is what -json prints.
+// pathList collects a flag given once per file.
+type pathList []string
+
+func (p *pathList) String() string { return strings.Join(*p, ", ") }
+
+func (p *pathList) Set(value string) error {
+	if value == "" {
+		return errors.New("needs a value")
+	}
+	*p = append(*p, value)
+	return nil
+}
+
+// report is what lint -json prints.
 type report struct {
 	Source   string         `json:"source"`
 	Path     string         `json:"path"`
@@ -82,6 +124,18 @@ type report struct {
 	Findings []lint.Finding `json:"findings"`
 }
 
+// auditReport is what audit -json prints: the counts as the audit keeps them,
+// four tallies and no total, with every result and the lines that were unread.
+type auditReport struct {
+	Sources []string         `json:"sources"`
+	Now     time.Time        `json:"now"`
+	Counts  audit.Counts     `json:"counts"`
+	Tokens  []audit.TokenRow `json:"tokens"`
+	Results []audit.Result   `json:"results"`
+	Unnamed int              `json:"unnamed"`
+	Unread  []string         `json:"unread,omitempty"`
+}
+
 func (c command) run(args []string) (int, error) {
 	if len(args) == 0 {
 		return exitFailure, fmt.Errorf("a command is needed\n\n%s", usage)
@@ -89,6 +143,8 @@ func (c command) run(args []string) (int, error) {
 	switch args[0] {
 	case "lint":
 		return c.lint(args[1:])
+	case "audit":
+		return c.audit(args[1:])
 	case "help", "-h", "-help", "--help":
 		fmt.Fprint(c.out, usage)
 		return exitOK, nil
@@ -156,6 +212,162 @@ func (c command) print(source string, opts lint.Options, findings []lint.Finding
 		Summary:  summary,
 		Findings: findings,
 	})
+}
+
+func (c command) audit(args []string) (int, error) {
+	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
+	var snapshots, versions pathList
+	fs.Var(&snapshots, "snapshots", "JSON file of recorded range fetches")
+	fs.Var(&versions, "robots", "dated robots.txt, as <date>=<path> or a path carrying the date")
+	var (
+		asJSON = fs.Bool("json", false, "print the report as JSON")
+		at     = fs.String("now", "", "RFC 3339 moment the audit is made")
+		useDNS = fs.Bool("dns", false, "make the reverse lookups at audit time")
+	)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(c.out, usage)
+			return exitOK, nil
+		}
+		return exitFailure, fmt.Errorf("%v\n\n%s", err, usage)
+	}
+	if fs.NArg() == 0 {
+		return exitFailure, fmt.Errorf("audit reads one or more log files, or \"-\" for standard input\n\n%s", usage)
+	}
+
+	now := time.Now()
+	if *at != "" {
+		parsed, err := time.Parse(time.RFC3339, *at)
+		if err != nil {
+			return exitFailure, fmt.Errorf("-now %q: %w", *at, err)
+		}
+		now = parsed
+	}
+	opts := audit.Options{Now: now}
+	for _, path := range snapshots {
+		loaded, err := readSnapshots(path)
+		if err != nil {
+			return exitFailure, err
+		}
+		opts.Snapshots = append(opts.Snapshots, loaded...)
+	}
+	for _, spec := range versions {
+		version, err := readVersion(spec)
+		if err != nil {
+			return exitFailure, err
+		}
+		opts.Robots = append(opts.Robots, version)
+	}
+	if *useDNS {
+		opts.Resolver = c.names
+		if opts.Resolver == nil {
+			opts.Resolver = net.DefaultResolver
+		}
+	}
+
+	var (
+		lines  []audit.Line
+		unread []string
+	)
+	for _, path := range fs.Args() {
+		got, errs, err := c.readLog(path)
+		if err != nil {
+			return exitFailure, err
+		}
+		lines = append(lines, got...)
+		for _, err := range errs {
+			unread = append(unread, fmt.Sprintf("%s: %v", path, err))
+		}
+	}
+
+	rep := audit.Run(context.Background(), lines, opts)
+	if err := c.printAudit(fs.Args(), now, rep, unread, *asJSON); err != nil {
+		return exitFailure, err
+	}
+	if len(unread) > 0 {
+		return exitErrors, nil
+	}
+	return exitOK, nil
+}
+
+func (c command) printAudit(sources []string, now time.Time, rep audit.Report, unread []string, asJSON bool) error {
+	if asJSON {
+		enc := json.NewEncoder(c.out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(auditReport{
+			Sources: sources,
+			Now:     now,
+			Counts:  rep.Counts,
+			Tokens:  rep.Tokens,
+			Results: rep.Results,
+			Unnamed: rep.Unnamed,
+			Unread:  unread,
+		})
+	}
+	if _, err := io.WriteString(c.out, audit.Text(rep)); err != nil {
+		return err
+	}
+	if len(unread) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n%d lines could not be read:\n", len(unread))
+	for _, u := range unread {
+		fmt.Fprintf(&b, "  %s\n", u)
+	}
+	_, err := io.WriteString(c.out, b.String())
+	return err
+}
+
+// readLog reads one log, or standard input for a path of "-". A line it cannot
+// read travels back beside the ones it could: the audit runs on what is there.
+func (c command) readLog(path string) ([]audit.Line, []error, error) {
+	r := c.in
+	if path != "-" {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer f.Close()
+		r = f
+	}
+	if r == nil {
+		return nil, nil, errors.New("no standard input to read the log from")
+	}
+	lines, errs := audit.Read(r)
+	return lines, errs, nil
+}
+
+func readSnapshots(path string) ([]identity.Snapshot, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	snaps, err := audit.ParseSnapshots(f)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", path, err)
+	}
+	return snaps, nil
+}
+
+func readVersion(spec string) (audit.Version, error) {
+	from, path, err := audit.Dated(spec)
+	if err != nil {
+		return audit.Version{}, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return audit.Version{}, err
+	}
+	defer f.Close()
+	file, err := robots.Parse(f)
+	if err != nil {
+		return audit.Version{}, fmt.Errorf("reading %s: %w", path, err)
+	}
+	return audit.Version{From: from, Source: path, File: file}, nil
 }
 
 // read returns the parsed file the argument names: a path on disk, or an http
