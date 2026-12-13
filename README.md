@@ -2,6 +2,45 @@
 
 crawlwarrant verifies which AI crawler is actually at the door and what the site allowed it: identity checks against published IP ranges and signatures, a machine-readable access policy, and a three-bucket audit of access logs (verified and compliant, verified and violating, impostors claiming a crawler's name). This module holds the `robots` package, which parses robots.txt, picks the group that governs a crawler, applies RFC 9309 matching, reads the `Content-Signal` lines of that group, and reads a fetch status as policy of its own, returning the rule or the status that decided a path so an audit can say why; the `purpose` package, which holds what each published crawler token is for as cited rows of data; the `identity` package, which settles who a request is before it applies what the site allowed, and never puts a vendor's group in force without evidence; the `webbotauth` package, which reads the header fields a Web Bot Auth request carries as the structured fields they are, fetches the keys a crawler publishes, and verifies the signature they describe against them; and the `lint` package, behind the `crawlwarrant` command, which reads a robots.txt file against what the operators publish about the tokens it names and reports where the file contradicts itself.
 
+## What a verdict proves
+
+One chain, in the order the packages take it, read from the fixtures the tests use. A log line records `192.0.2.10` asking for `/articles/one?q=a` at `01/Nov/2026:06:30:00 +0000` under a `User-Agent` naming `GPTBot`, and a recorded fetch of OpenAI's range file, read that morning, lists `192.0.2.0/25`:
+
+```go
+snap, err := identity.Load(identity.Snapshot{
+	Operator:  "OpenAI",
+	Tokens:    []string{"GPTBot"},
+	URL:       "https://openai.com/gptbot.json",
+	FetchedAt: time.Date(2026, time.November, 1, 0, 0, 0, 0, time.UTC),
+	Prefixes:  []netip.Prefix{netip.MustParsePrefix("192.0.2.0/25")},
+})
+if err != nil {
+	return err
+}
+ev := snap.Verify(netip.MustParseAddr("192.0.2.10"), "GPTBot", requested)
+v := identity.Decide(req, policy, ev)
+```
+
+`v.Reasons` is the whole verdict, in the order it was reached:
+
+1. `address in published range` — the evidence, before any policy is read: the address is inside a prefix of `https://openai.com/gptbot.json`, and the reason names the file and when it was fetched.
+2. `identity verified` — because range evidence ties the request to the operator, and only `signed`, `range` and `fcrdns` do.
+3. `group applied` — and only now: the `gptbot` group governs, because the identity was settled first. Had nothing verified it, the `*` group would govern instead.
+4. `rule decided` — RFC 9309, Section 2.2.2: the matching rule with the most octets, an allow rule winning a tie, named with its pattern and the line it was read from.
+
+Two things are read beside the rule and never turned into a decision of their own. `Group.Signals` carries the `Content-Signal` line of that same group, where `search`, `ai-input` and `ai-train` each stand at `yes`, `no` or unset. And `purpose.Lookup("GPTBot", requested)` returns the cited row: the operator, what the token is for, whether the operator publishes that robots.txt applies to it, and the day the source was read.
+
+Together, that is what a verdict proves: at that moment, from that address, under the ranges the operator had published by then and the robots.txt version in force then, the named rule decided that path. Each step is in the chain with the document it came from, so a reader can disagree with any one of them.
+
+What a verdict never claims:
+
+- Not that anything was done with the bytes. A `Content-Signal` line is the site's declaration, not evidence of use: `ai-train=no` beside an allowed fetch records what the site refused, never that a model was trained on the page.
+- Not that an unverified request is an impostor. A request that names a published token and proves nothing further is a claimant, gets the `*` group, and the chain says `claimed GPTBot, unverified` — nothing about it was disproved, it was only never verified.
+- Not which product of an operator sent the request when a shared range file matched. The chain carries `range file shared by several tokens` and the match proves the operator, no more.
+- Not that today's policy governed yesterday's request. A snapshot past its max age verifies nothing until it is fetched again, and a robots.txt version is supplied with the day it took effect or refused.
+- Not that a failure is evidence against the sender. A resolver that fails, a reverse name outside the published suffixes, a range file with no `creationTime` and a stale snapshot all travel as reasons and are held against nobody.
+- Not anything about a request that is not in the log, or a path the rules were not read for: a file that refuses a crawler under `/articles/` has said nothing about the rest of the site.
+
 ## robots
 
 ```go
@@ -254,6 +293,37 @@ go run ./cmd/crawlwarrant lint [-citation] [-json] [-path /] [-timeout 10s] <pat
 ```
 
 A path is read from disk. An `http` or `https` URL is fetched through the address policy a key directory fetch dials under, so neither a DNS record nor a redirect can aim the fetch at the network it is made from, and up to the five redirects RFC 9309 asks for are followed with every hop checked again. The status is read as policy by `robots.FromFetch`: an outcome that reaches no file is reported rather than linted. `-json` prints the findings with the source, the path and the counts, severities spelled out as the words they print. The exit code is 0 when nothing worse than a warning was found, 1 when at least one finding is an error, and 2 when the file could not be read.
+
+## Prior art
+
+Other projects answer neighbouring questions, and naming them is the quickest way to say what this one is:
+
+- **Anubis** stands in front of a site and asks the client for work: a challenge, proof-of-work, and FCrDNS rules for the crawlers it lets through by name. It is a gate that decides whether a request is served.
+- **knownbots** publishes the list itself — the tokens crawlers send and the evidence by which they are recognised — as data for whoever needs it.
+- **Cloudflare's web-bot-auth libraries**, in Rust and in TypeScript, implement the Web Bot Auth draft for the senders and receivers that want to sign and check requests under it.
+- **Google's robotstxt** is the parser Google published, the reference for how the rules of RFC 9309 are matched in practice.
+
+The difference here: nothing is asked of the client. There are no challenges and no proof-of-work, because every verdict is read from evidence that already exists — the ranges and keys the operator published, the signature the request carried, the site's own robots.txt and its own logs. The `webbotauth` package is a verifier of the pinned draft rather than a library for sending under it. The RFC 9309 decisions are exact and say which rule, on which line, decided the path, rather than only whether something was allowed. And what each token is for is a cited table with the day every row was read, not a judgement this project makes.
+
+## Non-goals
+
+- **It never queries an answer engine.** Nothing here asks ChatGPT, Perplexity or any other assistant whether a site appears in its answers. Every verdict comes from the site's logs, the operators' published files and the site's robots.txt.
+- **It never tracks mentions or share of voice.** No third-party page is crawled, no brand is monitored, and nothing counts how often a site is cited anywhere.
+- **It does not implement the AIPREF vocabulary.** `Content-Signal` is read as the Content Signals Policy publishes it and reported in that policy's own words; nothing is translated into another vocabulary, and no output here should be read as an AIPREF declaration.
+- **Nothing in the data is fetched at runtime.** The purpose table is rows read by hand from operator documents, and a range snapshot is a fetch the caller recorded and supplied.
+
+## Pinned versions
+
+| Document | Read in | The revision this follows |
+| --- | --- | --- |
+| RFC 9309, Robots Exclusion Protocol | `robots` | the published RFC: Section 2.2.1 for groups, 2.2.2 for matching, 2.3.1 for a fetch status, 2.5 for the 500 KiB limit |
+| Content Signals Policy | `robots` (`signal.go`) | the policy as published at <https://contentsignals.org>, which carries no version of its own; the keys read are `search`, `ai-input` and `ai-train` |
+| Web Bot Auth | `webbotauth` | the draft revision the `Draft` constant names, which every signature verdict carries so it says what document it was reached under |
+| RFC 9421, HTTP Message Signatures | `webbotauth` (`verify.go`) | the published RFC, Section 2.5 for the signature base |
+| RFC 9651, Structured Field Values | `internal/sfv` | the published RFC, parsed for the subset Web Bot Auth needs |
+| RFC 7638, JWK Thumbprint | `webbotauth` (`Keyring`) | the published RFC: a `keyid` must equal the thumbprint computed here |
+| RFC 8037, Ed25519 JWK | `webbotauth` (`Keyring`) | the published RFC, `OKP` on Ed25519 only |
+| `purpose.Table` | `purpose` | every row read on 2026-10-19 from the operator document its `SourceURL` names, and flagged `purpose row stale` once more than `StaleAfter`, 180 days, older than the time it is looked up at |
 
 Run the tests with `go test ./...`.
 
