@@ -4,7 +4,7 @@ crawlwarrant verifies which AI crawler is actually at the door and what the site
 
 ## What a verdict proves
 
-One chain, in the order the packages take it, read from the fixtures the tests use. A log line records `192.0.2.10` asking for `/articles/one?q=a` at `01/Nov/2026:06:30:00 +0000` under a `User-Agent` naming `GPTBot`, and a recorded fetch of OpenAI's range file, read that morning, lists `192.0.2.0/25`:
+One chain, in the order the packages take it, read from the fixtures the tests use. The line is the one `audit/parse_test.go` reads: `192.0.2.10` asking for `/articles/one?q=a` at `01/Nov/2026:06:30:00 +0000` under a `User-Agent` naming `GPTBot/1.2`, and a recorded fetch of OpenAI's range file, read that morning, lists `192.0.2.0/25`:
 
 ```go
 snap, err := identity.Load(identity.Snapshot{
@@ -28,7 +28,10 @@ v := identity.Decide(req, policy, ev)
 3. `group applied` — and only now: the `gptbot` group governs, because the identity was settled first. Had nothing verified it, the `*` group would govern instead.
 4. `rule decided` — RFC 9309, Section 2.2.2: the matching rule with the most octets, an allow rule winning a tie, named with its pattern and the line it was read from.
 
-Two things are read beside the rule and never turned into a decision of their own. `Group.Signals` carries the `Content-Signal` line of that same group, where `search`, `ai-input` and `ai-train` each stand at `yes`, `no` or unset. And `purpose.Lookup("GPTBot", requested)` returns the cited row: the operator, what the token is for, whether the operator publishes that robots.txt applies to it, and the day the source was read.
+Two more documents are read beside that rule, and neither is turned into a decision of its own:
+
+5. `Group.Signals` carries the `Content-Signal` line of that same group, where `search`, `ai-input` and `ai-train` each stand at `yes`, `no` or unset. It is what the site declared, read in the policy's own words, and it never moves the rule.
+6. `purpose.Lookup("GPTBot", requested)` returns the cited row: the operator, what the token is for, whether the operator publishes that robots.txt applies to it, the document the row was read from and the day it was read.
 
 Together, that is what a verdict proves: at that moment, from that address, under the ranges the operator had published by then and the robots.txt version in force then, the named rule decided that path. Each step is in the chain with the document it came from, so a reader can disagree with any one of them.
 
@@ -38,6 +41,7 @@ What a verdict never claims:
 - Not that an unverified request is an impostor. A request that names a published token and proves nothing further is a claimant, gets the `*` group, and the chain says `claimed GPTBot, unverified` — nothing about it was disproved, it was only never verified.
 - Not which product of an operator sent the request when a shared range file matched. The chain carries `range file shared by several tokens` and the match proves the operator, no more.
 - Not that today's policy governed yesterday's request. A snapshot past its max age verifies nothing until it is fetched again, and a robots.txt version is supplied with the day it took effect or refused.
+- Not that a key is still published. A signature verdict is reached against the directory document as it stood when it was fetched, and a key the next document omits is revoked by its absence: the verdict says what that directory published then, not what it publishes now.
 - Not that a failure is evidence against the sender. A resolver that fails, a reverse name outside the published suffixes, a range file with no `creationTime` and a stale snapshot all travel as reasons and are held against nobody.
 - Not anything about a request that is not in the log, or a path the rules were not read for: a file that refuses a crawler under `/articles/` has said nothing about the rest of the site.
 
@@ -303,7 +307,12 @@ Other projects answer neighbouring questions, and naming them is the quickest wa
 - **Cloudflare's web-bot-auth libraries**, in Rust and in TypeScript, implement the Web Bot Auth draft for the senders and receivers that want to sign and check requests under it.
 - **Google's robotstxt** is the parser Google published, the reference for how the rules of RFC 9309 are matched in practice.
 
-The difference here: nothing is asked of the client. There are no challenges and no proof-of-work, because every verdict is read from evidence that already exists — the ranges and keys the operator published, the signature the request carried, the site's own robots.txt and its own logs. The `webbotauth` package is a verifier of the pinned draft rather than a library for sending under it. The RFC 9309 decisions are exact and say which rule, on which line, decided the path, rather than only whether something was allowed. And what each token is for is a cited table with the day every row was read, not a judgement this project makes.
+The difference, point by point:
+
+- **Nothing is asked of the client.** There are no challenges and no proof-of-work, because every verdict is read from evidence that already exists: the ranges and keys the operator published, the signature the request carried, the site's own robots.txt and its own logs.
+- **A verifier, not a sender.** `webbotauth` checks requests against the draft revision `Draft` pins, and every verdict names that revision; nothing here signs a request to send under it.
+- **Exact RFC 9309 decisions.** A verdict says which rule, on which line, decided the path, rather than only whether something was allowed.
+- **A cited table, not a judgement.** What each token is for is rows read from operator documents, each with the URL it came from and the day it was read.
 
 ## Non-goals
 
