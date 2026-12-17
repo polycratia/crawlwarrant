@@ -17,7 +17,8 @@ import (
 	"time"
 )
 
-// MaxLineBytes is the longest log line Read accepts.
+// MaxLineBytes is the longest log line Read reads. A longer one is reported
+// and skipped.
 const MaxLineBytes = 1 << 20
 
 // clfTime is the time Combined Log Format writes between brackets.
@@ -51,31 +52,60 @@ func (e *ParseError) Unwrap() error { return e.Err }
 // JSON object, anything else as Combined Log Format. The brackets and trailing
 // commas of a JSON array are skipped, so a Cloudflare export reads whether it
 // was written as one array or as a line per request. A line that cannot be
-// read travels back as an error rather than stopping the audit.
+// read travels back as an error rather than stopping the audit, a line past
+// MaxLineBytes included: it is skipped to its end and the lines after it are
+// still read.
 func Read(r io.Reader) ([]Line, []error) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64<<10), MaxLineBytes)
+	br := bufio.NewReaderSize(r, 64<<10)
 	var (
 		lines []Line
 		errs  []error
 	)
-	for n := 1; sc.Scan(); n++ {
-		text := strings.TrimSuffix(strings.TrimSpace(sc.Text()), ",")
-		if text == "" || text == "[" || text == "]" {
-			continue
+	for n := 1; ; n++ {
+		raw, tooLong, err := readLine(br)
+		if tooLong {
+			errs = append(errs, &ParseError{Number: n, Err: fmt.Errorf("the line is longer than the %d bytes a log line may carry here, so it is skipped and the lines after it are still read", MaxLineBytes)})
+		} else if text := strings.TrimSuffix(strings.TrimSpace(raw), ","); text != "" && text != "[" && text != "]" {
+			line, perr := ParseLine(text)
+			if perr != nil {
+				errs = append(errs, &ParseError{Number: n, Raw: text, Err: perr})
+			} else {
+				line.Number = n
+				lines = append(lines, line)
+			}
 		}
-		line, err := ParseLine(text)
 		if err != nil {
-			errs = append(errs, &ParseError{Number: n, Raw: text, Err: err})
-			continue
+			if !errors.Is(err, io.EOF) {
+				errs = append(errs, err)
+			}
+			return lines, errs
 		}
-		line.Number = n
-		lines = append(lines, line)
 	}
-	if err := sc.Err(); err != nil {
-		errs = append(errs, err)
+}
+
+// readLine returns the next line without its newline, however long the lines
+// of the log are. One past MaxLineBytes is discarded to its end and reported
+// as tooLong, so it costs its own verdict rather than the rest of the log.
+func readLine(br *bufio.Reader) (string, bool, error) {
+	var (
+		b       strings.Builder
+		tooLong bool
+	)
+	for {
+		chunk, more, err := br.ReadLine()
+		if err != nil {
+			return b.String(), tooLong, err
+		}
+		if tooLong || b.Len()+len(chunk) > MaxLineBytes {
+			tooLong = true
+			b.Reset()
+		} else {
+			b.Write(chunk)
+		}
+		if !more {
+			return b.String(), tooLong, nil
+		}
 	}
-	return lines, errs
 }
 
 // ParseLine reads one log line.

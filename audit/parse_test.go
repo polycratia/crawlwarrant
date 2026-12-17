@@ -96,10 +96,32 @@ func TestReadReportsTheLineItCouldNotRead(t *testing.T) {
 	}
 }
 
+func TestReadKeepsReadingPastAnOversizedLine(t *testing.T) {
+	good := `2001:db8::1 - - [01/Nov/2026:06:30:00 +0000] "GET / HTTP/1.1" 200 1 "-" "` + gptbotAgent + `"`
+	oversized := strings.Repeat("x", MaxLineBytes+1)
+	lines, errs := Read(strings.NewReader(good + "\n" + oversized + "\n" + good + "\n"))
+	if len(lines) != 2 {
+		t.Errorf("lines = %d, want both readable lines: one oversized line costs its own verdict, not the log", len(lines))
+	}
+	if len(errs) != 1 {
+		t.Fatalf("errors = %v, want the one line that was too long to read", errs)
+	}
+	var pe *ParseError
+	if !errors.As(errs[0], &pe) {
+		t.Fatalf("error = %v, want a *ParseError", errs[0])
+	}
+	if pe.Number != 2 {
+		t.Errorf("number = %d, want the second line", pe.Number)
+	}
+	if len(lines) == 2 && lines[1].Number != 3 {
+		t.Errorf("number of the last line = %d, want 3: the skipped line still counts where it was read", lines[1].Number)
+	}
+}
+
 func TestParseRefusesALineAnAuditCannotPlaceInTime(t *testing.T) {
 	cases := map[string]string{
-		"no timestamp":        `{"clientIP":"192.0.2.10","userAgent":"GPTBot","clientRequestPath":"/"}`,
-		"an unreadable time":  `{"clientIP":"192.0.2.10","datetime":"yesterday","clientRequestPath":"/"}`,
+		"no timestamp":          `{"clientIP":"192.0.2.10","userAgent":"GPTBot","clientRequestPath":"/"}`,
+		"an unreadable time":    `{"clientIP":"192.0.2.10","datetime":"yesterday","clientRequestPath":"/"}`,
 		"a name for an address": `{"clientIP":"crawler.example","datetime":"2026-11-01T06:30:00Z"}`,
 	}
 	for name, text := range cases {
