@@ -1,6 +1,6 @@
 # crawlwarrant
 
-crawlwarrant verifies which AI crawler is actually at the door and what the site allowed it: identity checks against published IP ranges and signatures, a machine-readable access policy, and a three-bucket audit of access logs (verified and compliant, verified and violating, impostors claiming a crawler's name). This module holds the `robots` package, which parses robots.txt, picks the group that governs a crawler, applies RFC 9309 matching, reads the `Content-Signal` lines of that group, and reads a fetch status as policy of its own, returning the rule or the status that decided a path so an audit can say why; the `purpose` package, which holds what each published crawler token is for as cited rows of data; the `identity` package, which settles who a request is before it applies what the site allowed, and never puts a vendor's group in force without evidence; the `webbotauth` package, which reads the header fields a Web Bot Auth request carries as the structured fields they are, fetches the keys a crawler publishes, and verifies the signature they describe against them; and the `lint` package, behind the `crawlwarrant` command, which reads a robots.txt file against what the operators publish about the tokens it names and reports where the file contradicts itself.
+crawlwarrant verifies which AI crawler is actually at the door and what the site allowed it: identity checks against published IP ranges and signatures, a machine-readable access policy, and a four-bucket audit of access logs that are never summed (verified and compliant, verified and violating, verified fetches a person asked for, and claimants naming a crawler's name from outside its ranges). This module holds the `robots` package, which parses robots.txt, picks the group that governs a crawler, applies RFC 9309 matching, reads the `Content-Signal` lines of that group, and reads a fetch status as policy of its own, returning the rule or the status that decided a path so an audit can say why; the `purpose` package, which holds what each published crawler token is for as cited rows of data; the `identity` package, which settles who a request is before it applies what the site allowed, and never puts a vendor's group in force without evidence; the `webbotauth` package, which reads the header fields a Web Bot Auth request carries as the structured fields they are, fetches the keys a crawler publishes, and verifies the signature they describe against them; the `audit` package, which reads access logs and places every line that names a published token into one of those four buckets, each read against the range snapshot and the robots.txt version in force when the request arrived; and the `lint` package, behind the `crawlwarrant` command, which reads a robots.txt file against what the operators publish about the tokens it names and reports where the file contradicts itself.
 
 ## What a verdict proves
 
@@ -270,6 +270,40 @@ Both fields are RFC 9651 structured fields, parsed by `internal/sfv`, which read
 go test -run FuzzDictionary -fuzz FuzzDictionary ./internal/sfv
 ```
 
+## audit
+
+`audit` reads an access log and places every line that names a published crawler token into one of four buckets. They are kept apart on purpose: a fetch the site allowed, a fetch it refused, a fetch whose vendor publishes that robots.txt may not apply to it, and a request that only named a vendor token answer different questions, and a sum of them answers none.
+
+```go
+lines, errs := audit.Read(f)
+for _, err := range errs {
+	fmt.Fprintln(os.Stderr, err)
+}
+rep := audit.Run(ctx, lines, audit.Options{
+	Snapshots: snapshots,
+	Robots:    []audit.Version{{From: effective, Source: "robots.2026-11-01.txt", File: file}},
+	Now:       time.Now(),
+})
+fmt.Print(audit.Text(rep))
+```
+
+`Read` reads a line beginning with `{` as a JSON object and anything else as Combined Log Format, so a Cloudflare export reads whether it was written as one array or as a line per request: the brackets and trailing commas of an array are skipped. A line it cannot read travels back as a `*ParseError` naming the number it was read from rather than stopping the audit, a line past `MaxLineBytes` included — it is skipped to its end and the lines after it are still read. Each `Line` is the request in the terms an audit needs: when it arrived, the address it came from, the token it named, the path it asked for and the status the site answered.
+
+The buckets, each a `Result` with the chain of reasons that put the line there:
+
+- `verified-compliant`: evidence tied the request to the operator, and the robots.txt version in force when it arrived allowed the path. The result names the rule and the line it was read from, or says the group matched no rule.
+- `verified-violating`: the same evidence, and a `Disallow` rule of that version refused the path the crawler fetched.
+- `verified-user-initiated`: the request is verified, and the operator does not publish that robots.txt binds the token — `may-not` for `ChatGPT-User`, `unknown` for `Perplexity-User`. Neither compliance nor violation, because a rule it passed is not one the operator agreed to.
+- `claimant`: a request that named a vendor token from outside the ranges that vendor published for it, or named a control token no request is ever sent under. Nothing of a claimant is weighed against the vendor, and no claimant is counted as a violation: an unproven name violates nothing of the site's.
+
+A line that names no published token is counted in `Unnamed` and placed in no bucket at all: nothing was claimed, so nothing is weighed.
+
+Evidence is read as of the line's own timestamp. The snapshot that decides a line is the latest one for its token that had already been fetched when the request arrived, because one taken later speaks for ranges the request never met. A line older than every snapshot of its token gets `snapshot-after-request` instead of a verdict, and a token no snapshot was supplied for gets `snapshot-missing`; neither is a claimant, because a missing record is read as a missing record. Compliance is judged the same way, against the robots.txt version effective at that time, supplied as dated `Version` values — a line older than every version gets `robots-after-request`, and a line read with none supplied at all gets `robots-missing`.
+
+When no snapshot verifies an address and a `Resolver` is set, the reverse-DNS suffixes the operator publishes are tried, and the result carries `fcrdns-at-audit-time` naming both the moment of the lookup and the moment of the request: a name can be assigned, withdrawn or reassigned in between.
+
+`Counts` has no total and `Text` prints none. The four counts stand on their own lines, with the lines that got no verdict beside them and a row per token under them, and the tests pin that nothing in the output adds them up.
+
 ## lint
 
 `lint` reads a parsed robots.txt file against the `purpose` table and reports where the file contradicts itself. A finding names the token, the line the rule was read from, and the operator's own account of what refusing that token does, so a report quotes the vendor rather than guessing at the consequence:
@@ -320,6 +354,7 @@ The difference, point by point:
 - **It never tracks mentions or share of voice.** No third-party page is crawled, no brand is monitored, and nothing counts how often a site is cited anywhere.
 - **It does not implement the AIPREF vocabulary.** `Content-Signal` is read as the Content Signals Policy publishes it and reported in that policy's own words; nothing is translated into another vocabulary, and no output here should be read as an AIPREF declaration.
 - **Nothing in the data is fetched at runtime.** The purpose table is rows read by hand from operator documents, and a range snapshot is a fetch the caller recorded and supplied.
+- **No bucket is added to another.** The four counts answer different questions, so nothing here totals them.
 
 ## Pinned versions
 
