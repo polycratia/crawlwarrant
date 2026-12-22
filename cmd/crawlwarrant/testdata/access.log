@@ -1,0 +1,8 @@
+192.0.2.10 - - [29/Oct/2026:06:30:00 +0000] "GET /private/report HTTP/1.1" 200 10 "-" "GPTBot/1.2"
+192.0.2.10 - - [01/Nov/2026:06:30:00 +0000] "GET /public HTTP/1.1" 200 10 "-" "GPTBot/1.2"
+192.0.2.11 - - [01/Nov/2026:06:31:00 +0000] "GET /articles/one HTTP/1.1" 200 10 "-" "GPTBot/1.2"
+192.0.2.10 - - [01/Nov/2026:06:32:00 +0000] "GET /private/report HTTP/1.1" 200 10 "-" "GPTBot/1.2"
+192.0.2.200 - - [01/Nov/2026:06:33:00 +0000] "GET /private/report HTTP/1.1" 200 10 "-" "GPTBot/1.2"
+198.51.100.7 - - [01/Nov/2026:06:34:00 +0000] "GET /public HTTP/1.1" 200 10 "-" "GPTBot/1.2"
+{"clientIP":"2001:db8::1","userAgent":"ChatGPT-User/1.0","clientRequestPath":"/private/report","edgeResponseStatus":200,"datetime":"2026-11-01T06:35:00Z"}
+192.0.2.10 - - [01/Nov/2026:06:36:00 +0000] "GET /public HTTP/1.1" 200 10 "-" "curl/8.4.0"

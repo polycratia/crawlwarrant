@@ -1,6 +1,6 @@
 # crawlwarrant
 
-crawlwarrant verifies which AI crawler is actually at the door and what the site allowed it: identity checks against published IP ranges and signatures, a machine-readable access policy, and a four-bucket audit of access logs that are never summed (verified and compliant, verified and violating, verified fetches a person asked for, and claimants naming a crawler's name from outside its ranges). This module holds the `robots` package, which parses robots.txt, picks the group that governs a crawler, applies RFC 9309 matching, reads the `Content-Signal` lines of that group, and reads a fetch status as policy of its own, returning the rule or the status that decided a path so an audit can say why; the `purpose` package, which holds what each published crawler token is for as cited rows of data; the `identity` package, which settles who a request is before it applies what the site allowed, and never puts a vendor's group in force without evidence; the `webbotauth` package, which reads the header fields a Web Bot Auth request carries as the structured fields they are, fetches the keys a crawler publishes, and verifies the signature they describe against them; the `audit` package, which reads access logs and places every line that names a published token into one of those four buckets, each read against the range snapshot and the robots.txt version in force when the request arrived; and the `lint` package, behind the `crawlwarrant` command, which reads a robots.txt file against what the operators publish about the tokens it names and reports where the file contradicts itself.
+crawlwarrant verifies which AI crawler is actually at the door and what the site allowed it: identity checks against published IP ranges and signatures, a machine-readable access policy, and a four-bucket audit of access logs that are never summed (verified and compliant, verified and violating, verified fetches a person asked for, and claimants naming a crawler's name from outside its ranges). This module holds the `robots` package, which parses robots.txt, picks the group that governs a crawler, applies RFC 9309 matching, reads the `Content-Signal` lines of that group, and reads a fetch status as policy of its own, returning the rule or the status that decided a path so an audit can say why; the `purpose` package, which holds what each published crawler token is for as cited rows of data; the `identity` package, which settles who a request is before it applies what the site allowed, and never puts a vendor's group in force without evidence; the `webbotauth` package, which reads the header fields a Web Bot Auth request carries as the structured fields they are, fetches the keys a crawler publishes, and verifies the signature they describe against them; the `audit` package, behind the `crawlwarrant audit` command, which reads access logs and places every line that names a published token into one of those four buckets, each read against the range snapshot and the robots.txt version in force when the request arrived; and the `lint` package, behind the `crawlwarrant lint` command, which reads a robots.txt file against what the operators publish about the tokens it names and reports where the file contradicts itself.
 
 ## What a verdict proves
 
@@ -303,6 +303,30 @@ Evidence is read as of the line's own timestamp. The snapshot that decides a lin
 When no snapshot verifies an address and a `Resolver` is set, the reverse-DNS suffixes the operator publishes are tried, and the result carries `fcrdns-at-audit-time` naming both the moment of the lookup and the moment of the request: a name can be assigned, withdrawn or reassigned in between.
 
 `Counts` has no total and `Text` prints none. The four counts stand on their own lines, with the lines that got no verdict beside them and a row per token under them, and the tests pin that nothing in the output adds them up.
+
+### The audit command
+
+```
+go run ./cmd/crawlwarrant audit [-dns] [-json] [-now <RFC 3339>] [-robots <version>]... [-snapshots <file>]... <log path>...
+```
+
+It prints the four counts, each on its own line, then a row per token with the same buckets kept in columns of their own. A log path of `-` reads standard input.
+
+`-robots` is given once per robots.txt version, as `<date>=<path>` or as a path carrying the date, such as `robots.2026-11-01.txt`; a file with no date is refused, because which lines it governed could not be said. `-snapshots` names a JSON file of recorded range fetches, either a list or an object holding one under `snapshots`:
+
+```json
+{"snapshots": [{
+  "operator": "OpenAI",
+  "tokens": ["GPTBot"],
+  "url": "https://openai.com/gptbot.json",
+  "creationTime": "2026-10-31T23:00:00Z",
+  "fetchedAt": "2026-11-01T00:00:00Z",
+  "maxAge": "336h",
+  "prefixes": ["192.0.2.0/25"]
+}]}
+```
+
+Nothing touches the network unless `-dns` is given, which makes the reverse lookups at audit time and labels them so. `-now` sets the moment the audit is made, and `-json` prints the counts, the token rows and every result with its chain of reasons. The exit code is 0 when the audit ran, whatever it found, 1 when some lines could not be read, each of them named after the report, and 2 when a log or the material it is read against could not be read.
 
 ## lint
 
