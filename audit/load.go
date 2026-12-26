@@ -26,23 +26,26 @@ type snapshotFile struct {
 
 // jsonSnapshot is one recorded fetch of a range file as a supplied file writes
 // it. Times are RFC 3339 or a bare date and maxAge is a Go duration, so the
-// file stays readable by hand.
+// file stays readable by hand. File holds the operator's document exactly as it
+// was served, in place of creationTime and prefixes copied out of it.
 type jsonSnapshot struct {
-	Operator     string   `json:"operator"`
-	Tokens       []string `json:"tokens"`
-	URL          string   `json:"url"`
-	FinalURL     string   `json:"finalURL"`
-	CreationTime string   `json:"creationTime"`
-	FetchedAt    string   `json:"fetchedAt"`
-	MaxAge       string   `json:"maxAge"`
-	Prefixes     []string `json:"prefixes"`
+	Operator     string          `json:"operator"`
+	Tokens       []string        `json:"tokens"`
+	URL          string          `json:"url"`
+	FinalURL     string          `json:"finalURL"`
+	CreationTime string          `json:"creationTime"`
+	FetchedAt    string          `json:"fetchedAt"`
+	MaxAge       string          `json:"maxAge"`
+	Prefixes     []string        `json:"prefixes"`
+	File         json.RawMessage `json:"file"`
 }
 
 // ParseSnapshots reads the recorded fetches of the range files operators
 // publish, as either a JSON list of snapshots or an object holding that list
-// under "snapshots". Every one goes through identity.Load, so a general cloud
-// provider range list is refused here rather than left to verify requests it
-// cannot speak for.
+// under "snapshots". The ranges of each are given as "prefixes", or as "file"
+// holding the published document unchanged. Every one goes through
+// identity.Load, so a general cloud provider range list is refused here rather
+// than left to verify requests it cannot speak for.
 func ParseSnapshots(r io.Reader) ([]identity.Snapshot, error) {
 	data, err := io.ReadAll(r)
 	if err != nil {
@@ -84,6 +87,16 @@ func (j jsonSnapshot) snapshot() (identity.Snapshot, error) {
 		return identity.Snapshot{}, fmt.Errorf("fetchedAt: %w", err)
 	}
 	s.FetchedAt = fetchedAt
+	if len(j.File) > 0 {
+		if j.CreationTime != "" || len(j.Prefixes) > 0 {
+			return identity.Snapshot{}, errors.New("a snapshot gives either file or its own creationTime and prefixes, not both")
+		}
+		file, err := identity.ParseRangeFile(j.File)
+		if err != nil {
+			return identity.Snapshot{}, fmt.Errorf("file: %w", err)
+		}
+		s.CreationTime, s.Prefixes = file.CreationTime, file.Prefixes
+	}
 	if j.CreationTime != "" {
 		at, err := parseStamp(j.CreationTime)
 		if err != nil {
